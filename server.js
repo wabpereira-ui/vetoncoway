@@ -2514,6 +2514,65 @@ async function callClaude({ system, messages, tools, maxTokens, onUsage }) {
   return textBlocks.join('\n').trim();
 }
 
+// Igual a callClaude, mas devolve TAMBÉM o motivo do fim da resposta.
+// Sem isso não há como saber se o texto acabou por estar completo ou por ter batido no teto
+// de tokens — e foi assim que a resposta passou a chegar cortada no meio para o aluno.
+async function callClaudeCompleto({ system, messages, tools, maxTokens, onUsage }) {
+  let msgs = messages;
+  const partes = [];
+  const MAX_CONTINUACOES = 3;
+  let ultimoMotivo = 'end_turn';
+
+  for (let tentativa = 0; tentativa <= MAX_CONTINUACOES; tentativa++) {
+    const body = {
+      model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
+      max_tokens: maxTokens || 2000,
+      system,
+      messages: msgs
+    };
+    if (tools) body.tools = tools;
+    const response = await fetch(process.env.ANTHROPIC_API_URL || 'https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': ANTHROPIC_API_KEY,
+        'anthropic-version': '2023-06-01'
+      },
+      body: JSON.stringify(body)
+    });
+    const data = await response.json();
+    if (data.error) {
+      console.error('Erro da API Anthropic:', data.error);
+      return partes.length ? { text: partes.join(''), stopReason: 'erro_parcial' } : { text: '', stopReason: 'erro' };
+    }
+    if (onUsage && data.usage) {
+      onUsage({ input: data.usage.input_tokens || 0, output: data.usage.output_tokens || 0,
+        searches: (data.usage.server_tool_use && data.usage.server_tool_use.web_search_requests) || 0 });
+    }
+    const texto = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
+    if (texto) partes.push(texto);
+    ultimoMotivo = data.stop_reason || 'end_turn';
+
+    // Só continua quando o corte foi por TAMANHO. 'end_turn' é resposta completa.
+    if (ultimoMotivo !== 'max_tokens') break;
+    console.warn('Resposta atingiu o teto de tokens; continuando de onde parou (tentativa ' + (tentativa + 1) + ').');
+    msgs = [
+      ...msgs,
+      { role: 'assistant', content: texto },
+      { role: 'user', content: 'Continue exatamente de onde parou. Não repita nada do que já foi escrito, não escreva introdução, não recomece a explicação — apenas siga o texto a partir do ponto onde ele terminou.' }
+    ];
+  }
+  // Junta com espaço quando a emenda cairia no meio de palavras: "discreta.Conclusão" vira
+  // "discreta. Conclusão". O corte por token não respeita limite de palavra.
+  let texto = '';
+  for (const p of partes) {
+    if (!texto) { texto = p; continue; }
+    const precisaEspaco = !/[\s\n]$/.test(texto) && !/^[\s\n]/.test(p);
+    texto += (precisaEspaco ? ' ' : '') + p;
+  }
+  return { text: texto, stopReason: ultimoMotivo };
+}
+
 const HISTORY_MAX_MESSAGES = 16; // 8 trocas (pergunta+resposta) de memória por conversa
 
 // Monta a mensagem do turno atual: contexto do acervo + textos de exame extraídos (se houver)
@@ -2554,9 +2613,11 @@ async function dosesRelevantes(pergunta, assuntosPergunta, limite = 12) {
     // conferir nada. doc_doses só tem o nome do arquivo; a citação está em doc_metadata.
     ({ rows: linhas } = await pool.query(
       `SELECT d.id, d.doc_id, d.fonte_nome, d.medicamento, d.dose, d.indicacao, d.especie,
-              m.referencia_completa, m.autores, m.ano, m.revista, m.doi
+              m.referencia_completa, m.autores, m.ano, m.revista, m.doi,
+              LEFT(ds.text, 4000) AS doc_texto
          FROM doc_doses d
          LEFT JOIN doc_metadata m ON m.doc_id = d.doc_id
+         LEFT JOIN docs ds ON ds.id = d.doc_id
         ORDER BY d.created_at DESC LIMIT 400`
     ));
   } catch (e) {
@@ -2592,6 +2653,21 @@ async function dosesRelevantes(pergunta, assuntosPergunta, limite = 12) {
   return filtradas.slice(0, limite);
 }
 
+// Extrai citação do PRÓPRIO TEXTO do artigo, sem IA e sem depender da ficha.
+// Medido em 19 de 19 artigos reais do acervo: o DOI aparece no texto em todos. É a rede que
+// evita "referência não catalogada" quando a catalogação ainda não passou por aquele material.
+function citacaoDoTexto(texto) {
+  const t = String(texto || '').slice(0, 4000);
+  const doi = (t.match(/10\.\d{4,9}\/[^\s;,)]+/) || [''])[0].replace(/[.,;]$/, '');
+  const ano = (t.match(/\b(19|20)\d{2}\b/) || [''])[0];
+  const rev = (t.match(/\b(J\s?Vet\s?(Intern)?\s?Med|Vet\s?Comp\s?Oncol|Vet\s?Clin\s?North\s?Am|J\s?Am\s?Vet\s?Med\s?Assoc|J\s?Small\s?Anim\s?Pract|Vet\s?Rec|Vet\s?Pathol|Front\s?Vet\s?Sci|BMC\s?Vet\s?Res|PLoS\s?One|Sci\s?Rep|Animals|Cancers|Cells|In\s?Vivo|J\s?Vet\s?Med\s?Sci|Vet\s?Sci)\b/i) || [''])[0];
+  const partes = [];
+  if (rev) partes.push(rev.replace(/\s+/g, ' '));
+  if (ano) partes.push(ano);
+  if (doi) partes.push('doi:' + doi);
+  return partes.join(', ');
+}
+
 // Citação de uma dose. Ordem de preferência: referência completa da ficha; depois
 // autores/ano/revista/doi; por último o nome do arquivo. O nome do arquivo NÃO é uma
 // referência — quando só ele existe, o texto diz isso com clareza, em vez de "não catalogada",
@@ -2602,6 +2678,9 @@ function citacaoDaDose(d) {
   let c = partes.join(', ');
   if (d.doi && String(d.doi).trim()) c += (c ? ' · ' : '') + 'doi:' + String(d.doi).trim();
   if (c) return c;
+  // Ficha vazia: tenta o texto do próprio documento antes de desistir.
+  const doTexto = citacaoDoTexto(d.doc_texto);
+  if (doTexto) return doTexto + ' — arquivo: ' + (d.fonte_nome || 'acervo');
   return 'arquivo ' + (d.fonte_nome || 'do acervo') + ' (sem ficha de citação)';
 }
 
@@ -2660,13 +2739,20 @@ async function askClaudeCore(history, question, contextBlock, { images, examText
   const tools = cfg.searchMode === 'acervo' ? undefined
     : [{ type: 'web_search_20250305', name: 'web_search', max_uses: cfg.searchMode === 'acervo_web' ? 2 : 5 }];
   let usage = null;
-  const raw = await callClaude({
+  // 8000 em vez de 4000: laudo com vários achados + raciocínio clínico passa fácil de 4000,
+  // e era nesse teto que a resposta morria no meio. O custo é por token gerado, não pelo teto.
+  // A continuação automática cobre o caso de ainda assim bater no limite.
+  const r = await callClaudeCompleto({
     system: buildSystemPrompt(cfg),
     messages,
     tools,
-    maxTokens: 4000,
+    maxTokens: 8000,
     onUsage: u => { usage = u; }
   });
+  const raw = r && r.text ? r.text : null;
+  if (r && r.stopReason === 'max_tokens') {
+    console.warn('Aviso: a resposta ainda terminou no teto de tokens depois das continuações.');
+  }
 
   if (raw === null) {
     return { answer: 'Desculpe, tive um problema para consultar o acervo agora. Tente novamente em instantes.', tier: 'erro' };
