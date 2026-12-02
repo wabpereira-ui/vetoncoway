@@ -99,6 +99,10 @@ async function initDb() {
   // foram usados — permite montar o ranking de "assuntos mais procurados".
   await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS tier TEXT;`);
   await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS source_doc_ids JSONB;`);
+  // Por que a resposta da IA terminou: 'end_turn' (completa), 'max_tokens' (bateu no teto,
+  // mesmo depois das continuações) ou 'erro_parcial'. Sem esta coluna não há como medir
+  // quantas respostas ainda saem cortadas — e o aluno era avisado de nada.
+  await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS stop_reason TEXT;`);
   // Triagem Oncoway: ficha catalográfica estruturada por artigo (tipo de neoplasia, tópicos,
   // palavras-chave, resumo) — gerada uma vez por artigo, usada para melhorar a busca.
   await pool.query(`
@@ -786,12 +790,12 @@ async function loadConversationMessages(conversationId) {
   );
   return rows;
 }
-async function appendMessage(conversationId, role, content, { tier, sourceDocIds } = {}) {
+async function appendMessage(conversationId, role, content, { tier, sourceDocIds, stopReason } = {}) {
   if (!useDb) return;
   const id = 'msg-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
   await pool.query(
-    'INSERT INTO messages (id, conversation_id, role, content, tier, source_doc_ids) VALUES ($1,$2,$3,$4,$5,$6)',
-    [id, conversationId, role, content, tier || null, sourceDocIds && sourceDocIds.length ? JSON.stringify(sourceDocIds) : null]
+    'INSERT INTO messages (id, conversation_id, role, content, tier, source_doc_ids, stop_reason) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+    [id, conversationId, role, content, tier || null, sourceDocIds && sourceDocIds.length ? JSON.stringify(sourceDocIds) : null, stopReason || null]
   );
   await pool.query('UPDATE conversations SET updated_at = now() WHERE id=$1', [conversationId]);
 }
@@ -2575,6 +2579,30 @@ async function callClaudeCompleto({ system, messages, tools, maxTokens, onUsage 
 
 const HISTORY_MAX_MESSAGES = 16; // 8 trocas (pergunta+resposta) de memória por conversa
 
+// Os quatro cards da tela inicial. O texto deles não é pergunta do aluno — é um atalho.
+// Guardá-lo no histórico (e no painel de "sem cobertura") poluía a lista com registros que
+// ninguém escreveu: 10 de 42 registros de botão apareciam como dúvida real.
+const TEXTOS_CARD = [
+  'Quero discutir um caso clínico. Pode me guiar pelo raciocínio?',
+  'Quero interpretar um exame. Vou anexar o resultado.',
+  'Qual a dose de vincristina no CHOP?',
+  'Como estadiar um mastocitoma cutâneo?'
+];
+
+function ehAtalhoDeCard(question) {
+  const q = String(question || '').trim().toLowerCase();
+  return Boolean(q) && TEXTOS_CARD.some(t => t.toLowerCase() === q);
+}
+
+// Texto que vai para o histórico do aluno. Quando a mensagem é um atalho, o histórico fica
+// legível: com anexo, "[anexo(s) de exame enviado(s)]"; sem anexo, a tag marca que veio de botão.
+function textoParaHistorico(question, temAnexo) {
+  const q = String(question || '').trim();
+  if (temAnexo && ehAtalhoDeCard(q)) return '[anexo(s) de exame enviado(s)]';
+  if (!q) return temAnexo ? '[anexo(s) de exame enviado(s)]' : q;
+  return q;
+}
+
 // Monta a mensagem do turno atual: contexto do acervo + textos de exame extraídos (se houver)
 // + a pergunta, mais quaisquer imagens anexadas (até 5).
 // Monta o bloco de contexto que vai para o modelo. Aqui a bibliografia é retirada do próprio
@@ -2750,12 +2778,13 @@ async function askClaudeCore(history, question, contextBlock, { images, examText
     onUsage: u => { usage = u; }
   });
   const raw = r && r.text ? r.text : null;
-  if (r && r.stopReason === 'max_tokens') {
+  const stopReason = (r && r.stopReason) || null;
+  if (stopReason === 'max_tokens') {
     console.warn('Aviso: a resposta ainda terminou no teto de tokens depois das continuações.');
   }
 
   if (raw === null) {
-    return { answer: 'Desculpe, tive um problema para consultar o acervo agora. Tente novamente em instantes.', tier: 'erro' };
+    return { answer: 'Desculpe, tive um problema para consultar o acervo agora. Tente novamente em instantes.', tier: 'erro', stopReason };
   }
 
   const tagMatch = raw.match(/\[\[FONTE:(ACERVO|GERAL|SEM_COBERTURA)\]\]\s*$/i);
@@ -2766,7 +2795,13 @@ async function askClaudeCore(history, question, contextBlock, { images, examText
     tier = t === 'ACERVO' ? 'acervo' : t === 'SEM_COBERTURA' ? 'sem_cobertura' : 'fallback';
     answer = raw.slice(0, tagMatch.index).trim();
   }
-  return { answer, tier, usage };
+  // Se ainda assim a resposta ficou incompleta, o aluno precisa saber. Antes o texto chegava
+  // cortado e parecia completo — ele lia "a dose de vincristina é" e ficava sem o resto.
+  if (stopReason === 'max_tokens' || stopReason === 'erro_parcial') {
+    answer += '\n\n⚠ A resposta acima foi interrompida pelo limite de tamanho e pode estar incompleta. '
+      + 'Peça "continue de onde parou" ou divida a pergunta em partes menores.';
+  }
+  return { answer, tier, usage, stopReason };
 }
 
 // Versão com memória de sessão simples (retaguarda sem banco de dados, e usada pelo WhatsApp).
@@ -2774,7 +2809,7 @@ async function askClaude(session, question, contextBlock, { images, examTexts } 
   const history = session.history || [];
   const result = await askClaudeCore(history, question, contextBlock, { images, examTexts });
 
-  const historyQuestion = question || (images?.length || examTexts?.length ? '[anexo(s) de exame enviado(s)]' : question);
+  const historyQuestion = textoParaHistorico(question, Boolean(images?.length || examTexts?.length));
   session.history = [...history, { role: 'user', content: historyQuestion }, { role: 'assistant', content: result.answer }];
   while (session.history.length > HISTORY_MAX_MESSAGES) session.history.shift();
 
@@ -2797,7 +2832,6 @@ app.post('/api/ask', access.requireApprovedApi, async (req, res) => {
     const safeImages = Array.isArray(images) ? images.slice(0, 5) : [];
     const safeExamTexts = Array.isArray(examTexts) ? examTexts.slice(0, 5) : [];
     const finalQuestion = question || 'Interprete o(s) exame(s) anexado(s).';
-
     // Cota do plano: confere antes de gastar com a IA.
     const isExam = safeImages.length > 0 || safeExamTexts.length > 0;
     const quota = await checkQuota(req.student.studentId, isExam);
@@ -2824,11 +2858,12 @@ app.post('/api/ask', access.requireApprovedApi, async (req, res) => {
       }
       const history = await loadConversationMessages(conversationId);
       result = await askClaudeCore(history, finalQuestion, contextBlock, { images: safeImages, examTexts: safeExamTexts });
-      const historyQuestion = question || (safeImages.length || safeExamTexts.length ? '[anexo(s) de exame enviado(s)]' : question);
+      const historyQuestion = textoParaHistorico(question, Boolean(safeImages.length || safeExamTexts.length));
       await appendMessage(conversationId, 'user', historyQuestion);
       await appendMessage(conversationId, 'assistant', result.answer, {
         tier: result.tier,
-        sourceDocIds: result.tier === 'acervo' ? sourceDocIds : []
+        sourceDocIds: result.tier === 'acervo' ? sourceDocIds : [],
+        stopReason: result.stopReason
       });
       await maybeSetConversationTitle(conversationId, question);
     } else {
