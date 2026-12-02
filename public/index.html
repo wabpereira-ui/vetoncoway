@@ -334,7 +334,7 @@ function emptyStateHtml(){
     <p>Descreva o paciente, cole ou anexe exames (até 5 fotos/PDFs) ou pergunte por voz. As respostas seguem o método de ${m}.</p>
     ${BRAND.showEntryCards === false ? '' : `<div class="entry-cards">
       <div class="entry-card" onclick="askQuick(this)" data-q="Quero discutir um caso clínico. Pode me guiar pelo raciocínio?"><b>Discutir um caso</b><span>Raciocínio clínico passo a passo, com perguntas que afinam a conduta.</span></div>
-      <div class="entry-card" onclick="askQuick(this)" data-q="Quero interpretar um exame. Vou anexar o resultado."><b>Interpretar exames</b><span>Hemograma, bioquímico, citologia e imagem, lidos no contexto oncológico.</span></div>
+      <div class="entry-card" onclick="askQuick(this)" data-q="Quero interpretar um exame. Vou anexar o resultado." data-needsAttachment="1"><b>Interpretar exames</b><span>Hemograma, bioquímico, citologia e imagem, lidos no contexto oncológico.</span></div>
       <div class="entry-card" onclick="askQuick(this)" data-q="Qual a dose de vincristina no CHOP?"><b>Consultar dose / protocolo</b><span>Faixas de referência com a fonte e o alerta de conferência.</span></div>
       <div class="entry-card" onclick="askQuick(this)" data-q="Como estadiar um mastocitoma cutâneo?"><b>Estadiamento e conduta</b><span>O que pedir, em que ordem e por quê.</span></div>
     </div>`}
@@ -697,8 +697,60 @@ function toggleDictation(){
 setupDictation();
 
 function askQuick(el){
-  document.getElementById('input').value = el.dataset.q || el.textContent;
+  const texto = el.dataset.q || el.textContent;
+
+  // Card que só faz sentido COM anexo (ex.: "Interpretar exames"). Antes ele escrevia a
+  // pergunta e enviava na mesma hora: a mensagem saía sem anexo nenhum e o arquivo que o
+  // aluno anexava em seguida caía na pergunta seguinte. Agora o card só prepara o terreno:
+  // abre o seletor de arquivo e deixa o texto pronto para quando houver anexo.
+  if(el.dataset.needsAttachment === '1'){
+    const input = document.getElementById('input');
+    input.value = '';
+    input.placeholder = 'Anexe o exame (foto ou PDF) e escreva o caso, se quiser.';
+    limparAvisoAnexo();
+    document.getElementById('fileInput').click();
+    input.focus();
+    return;
+  }
+
+  document.getElementById('input').value = texto;
   sendMessage();
+}
+
+// ---- Aviso de "pergunta que pede anexo, mas chegou sem anexo" ----
+// Não usa alert(): no celular o alert bloqueia a tela toda e o aluno perde o contexto.
+// Fica uma faixa acima do campo de escrita, com saída para quem realmente quer enviar
+// a pergunta por escrito (ex.: "como interpretar um exame de urina?").
+const ATALHO_PEDE_ANEXO = /interpretar um exame|vou anexar/i;
+let enviarSemAnexoMesmoAssim = false;
+
+function perguntaPediuAnexo(question){
+  if(!ATALHO_PEDE_ANEXO.test(question)) return false;
+  // Pergunta de verdade tem interrogação: "Como interpretar um exame de urina?" é dúvida,
+  // não atalho, e passa direto. O texto do card ("...Vou anexar o resultado.") e o pedido
+  // escrito sem '?' são barrados — e o aviso sempre oferece "Enviar sem anexo".
+  if(/\?/.test(question)) return false;
+  return true;
+}
+function mostrarAvisoAnexo(){
+  limparAvisoAnexo();
+  const row = document.getElementById('attachmentsRow');
+  row.style.display = 'flex';
+  const box = document.createElement('div');
+  box.id = 'avisoAnexo';
+  box.style.cssText = 'display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:13px;color:#7A4E1F;background:#FDF6E9;border:1px solid var(--amber,#E0B252);border-radius:var(--r,3px);padding:10px 12px;';
+  box.innerHTML = '<span>📎 Esta pergunta precisa de um exame anexado. Toque no clipe para escolher a foto ou o PDF.</span>'
+    + '<button type="button" class="new-chat-btn" style="max-width:220px;margin:0;" id="avisoAnexoEnviar">Enviar sem anexo</button>';
+  row.parentNode.insertBefore(box, row);
+  document.getElementById('avisoAnexoEnviar').onclick = ()=>{
+    enviarSemAnexoMesmoAssim = true;
+    const box = document.getElementById('avisoAnexo');
+    if(box) box.remove();
+    sendMessage();
+  };
+}
+function limparAvisoAnexo(){
+  document.getElementById('avisoAnexo')?.remove();
 }
 
 function addMessageToDOM(role, html){
@@ -715,6 +767,16 @@ async function sendMessage(){
   const input = document.getElementById('input');
   const question = input.value.trim();
   if(!question && !pendingAttachments.length) return;
+
+  // O card "Interpretar exames" manda o texto pronto. Se o anexo não veio junto, enviar
+  // assim mesmo é o defeito que fez um aluno clicar quatro vezes em 45 minutos: a resposta
+  // vinha sem exame nenhum e o arquivo dele ficava órfão. Aqui a mensagem não sai.
+  if(pendingAttachments.length === 0 && !enviarSemAnexoMesmoAssim && perguntaPediuAnexo(question)){
+    mostrarAvisoAnexo();
+    document.getElementById('fileInput').click();
+    return;
+  }
+  limparAvisoAnexo();
 
   const attachments = pendingAttachments;
   input.value = '';
